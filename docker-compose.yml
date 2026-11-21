@@ -69,6 +69,7 @@ services:
     volumes:
       - ./backend/mosquitto/mosquitto.conf:/mosquitto/config/mosquitto.conf
       - ./backend/mosquitto/password_file:/mosquitto/config/password_file
+      - ./backend/mosquitto/acl:/mosquitto/config/acl
     networks:
       - smart_network
 
