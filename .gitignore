@@ -8,6 +8,7 @@ __pycache__/
 .env
 *.env.local
 .env.production
+backend/mosquitto/password_file
 
 # System Files
 .DS_Store
@@ -33,4 +34,4 @@ backend-spring/.gradle/
 backend-spring/build/
 backend-spring/bin/
 backend-spring/out/
-backend-spring/.idea/
+backend-spring/.idea/backend/mosquitto/password_file
