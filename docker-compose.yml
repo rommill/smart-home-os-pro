@@ -120,7 +120,7 @@ services:
       test:
         [
           "CMD-SHELL",
-          'mosquitto_pub -h 127.0.0.1 -p 1883 -u "$$MQTT_USER" -P "$$MQTT_PASSWORD" -t ''health/check'' -m ''ping'' >/dev/null 2>&1 || [ $$? -eq 5 ]',
+          'mosquitto_pub -h 127.0.0.1 -p 1883 -u "$$MQTT_USER" -P "$$MQTT_PASSWORD" -t ''health/check'' -m ''ping''',
         ]
       interval: 5s
       timeout: 3s

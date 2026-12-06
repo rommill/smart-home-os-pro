@@ -2,3 +2,4 @@ user smart_home_backend
 topic read home/+/telemetry
 topic read home/+/status
 topic write home/+/command
+topic write health/check
