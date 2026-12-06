@@ -101,6 +101,9 @@ services:
     depends_on:
       mqtt_passwd_init:
         condition: service_completed_successfully
+    environment:
+      MQTT_USER: ${MQTT_USER:?MQTT_USER is required}
+      MQTT_PASSWORD: ${MQTT_PASSWORD:?MQTT_PASSWORD is required}
     ports:
       # [EN] Access only from host (127.0.0.1), external internet access is closed
       # [RU] Доступ только с хоста (127.0.0.1), наружу порт закрыт
@@ -113,6 +116,16 @@ services:
       - mqtt_passwd_file:/mosquitto/creds:ro
     networks:
       - smart_network
+    healthcheck:
+      test:
+        [
+          "CMD-SHELL",
+          'mosquitto_pub -h 127.0.0.1 -p 1883 -u "$$MQTT_USER" -P "$$MQTT_PASSWORD" -t ''health/check'' -m ''ping'' >/dev/null 2>&1 || [ $$? -eq 5 ]',
+        ]
+      interval: 5s
+      timeout: 3s
+      retries: 5
+      start_period: 3s
 
   # --- 4. Go Backend Service / Сервис бэкенда на Go ---
   backend_go:
@@ -147,7 +160,7 @@ services:
       db_nosql:
         condition: service_healthy
       broker:
-        condition: service_started
+        condition: service_healthy
 
   # --- 5. Prometheus Monitoring / Мониторинг метрик (Prometheus) ---
   prometheus:
