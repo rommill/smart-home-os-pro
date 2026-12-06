@@ -1,5 +1,8 @@
+# [EN] MQTT Access Control List (ACL) Rules
+# [RU] Правила разграничения доступа (ACL) для MQTT-брокера
+
 # [EN] Backend service role: consumes telemetry/status, publishes commands and health ping
-# [RU] Роль бэкенда: читает телеметрию/статус, публикует команды и health ping
+# [RU] Роль бэкенда: читает телеметрию и статус, публикует команды и health ping
 user smart_home_backend
 topic read home/+/telemetry
 topic read home/+/status
@@ -7,7 +10,7 @@ topic write home/+/command
 topic write health/check
 
 # [EN] Device / bridge role: publishes telemetry/status, reads commands only
-# [RU] Роль устройств / моста: публикует телеметрию/статус, читает только команды
+# [RU] Роль устройств / моста: публикует телеметрию и статус, читает только команды
 user smart_home_device
 topic write home/+/telemetry
 topic write home/+/status
