@@ -69,6 +69,8 @@ services:
     environment:
       MQTT_USER: ${MQTT_USER:?MQTT_USER is required}
       MQTT_PASSWORD: ${MQTT_PASSWORD:?MQTT_PASSWORD is required}
+      MQTT_DEVICE_USER: ${MQTT_DEVICE_USER:?MQTT_DEVICE_USER is required}
+      MQTT_DEVICE_PASSWORD: ${MQTT_DEVICE_PASSWORD:?MQTT_DEVICE_PASSWORD is required}
     volumes:
       - mqtt_passwd_file:/mosquitto/passwd_out
     entrypoint:
@@ -76,10 +78,10 @@ services:
       - -c
       - |
         set -eu
-        # [EN] Fail fast if required credentials are empty
-        # [RU] Мгновенно завершаем работу, если логин или пароль пустые
-        if [ -z "$${MQTT_USER:-}" ] || [ -z "$${MQTT_PASSWORD:-}" ]; then
-          echo "ERROR: MQTT_USER and MQTT_PASSWORD must be non-empty" >&2
+        # [EN] Fail fast if required backend or device credentials are empty
+        # [RU] Мгновенно завершаем работу, если логин или пароль бэкенда или устройств пустые
+        if [ -z "$${MQTT_USER:-}" ] || [ -z "$${MQTT_PASSWORD:-}" ] || [ -z "$${MQTT_DEVICE_USER:-}" ] || [ -z "$${MQTT_DEVICE_PASSWORD:-}" ]; then
+          echo "ERROR: MQTT_USER, MQTT_PASSWORD, MQTT_DEVICE_USER, and MQTT_DEVICE_PASSWORD must be non-empty" >&2
           exit 1
         fi
 
@@ -90,6 +92,7 @@ services:
         touch /mosquitto/passwd_out/password_file
         chmod 0600 /mosquitto/passwd_out/password_file
         mosquitto_passwd -b -c /mosquitto/passwd_out/password_file "$$MQTT_USER" "$$MQTT_PASSWORD"
+        mosquitto_passwd -b /mosquitto/passwd_out/password_file "$$MQTT_DEVICE_USER" "$$MQTT_DEVICE_PASSWORD"
         chown 1883:1883 /mosquitto/passwd_out/password_file
         chmod 0400 /mosquitto/passwd_out/password_file
 

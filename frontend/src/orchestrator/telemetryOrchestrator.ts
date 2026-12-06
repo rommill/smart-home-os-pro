@@ -1,10 +1,30 @@
-import { fetchTelemetry, updateTargetTemperatureRequest } from "../api/api";
+import {
+  fetchTelemetry,
+  TelemetryResponse,
+  updateTargetTemperatureRequest,
+} from "../api/api";
 import { getToken, removeToken } from "../auth/auth";
 import { updateStatus, renderRooms, toggleAuthView } from "../render/render";
 import { RoomData } from "../types/telemetry";
 
 let telemetryInterval: number | null = null;
 let ws: WebSocket | null = null;
+
+// RU: Проверка, что payload соответствует ожидаемому формату массива комнат или объекта { rooms, devices }
+// EN: Verify that payload matches either a rooms array or a { rooms, devices } object
+function isTelemetryPayload(
+  payload: TelemetryResponse | RoomData[],
+): payload is TelemetryResponse | RoomData[] {
+  if (Array.isArray(payload)) {
+    return true;
+  }
+
+  if (payload !== null && typeof payload === "object") {
+    return Array.isArray(payload.rooms) || Array.isArray(payload.devices);
+  }
+
+  return false;
+}
 
 // RU: Остановка поллинга по REST API
 // EN: Stop REST API polling
@@ -99,9 +119,9 @@ export async function checkAndRefreshTelemetry(): Promise<void> {
   }
 
   try {
-    const data: RoomData[] = await fetchTelemetry(token);
+    const data = await fetchTelemetry(token);
 
-    if (Array.isArray(data)) {
+    if (isTelemetryPayload(data)) {
       renderRooms(data);
       updateStatus("statusOnline", "success");
       toggleAuthView(false);

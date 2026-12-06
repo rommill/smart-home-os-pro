@@ -41,8 +41,10 @@ func InitPostgres(connStr string) *sql.DB {
     CREATE TABLE IF NOT EXISTS rooms (
         id SERIAL PRIMARY KEY,
         name VARCHAR(100) NOT NULL,
-        target_temperature NUMERIC(4,2) DEFAULT 22.0
-    );`
+        target_temperature NUMERIC(4,2) DEFAULT 22.0,
+        user_id INTEGER REFERENCES users(id)
+    );
+    ALTER TABLE rooms ADD COLUMN IF NOT EXISTS user_id INTEGER REFERENCES users(id);`
 
     if _, err := db.ExecContext(ctx, createTablesSQL); err != nil {
         log.Printf("⚠️ [PG MIGRATION NOTICE] Table schema setup warning: %v", err)
@@ -69,11 +71,12 @@ func InitPostgres(connStr string) *sql.DB {
 
     // 3. Database seeding: ensure default room entries exist
     _, err = db.ExecContext(ctx, `
-        INSERT INTO rooms (id, name, target_temperature) VALUES 
-        (1, 'Living Room', 22.5),
-        (2, 'Bedroom', 21.0)
-        ON CONFLICT (id) DO NOTHING;
-    `)
+    INSERT INTO rooms (id, name, target_temperature, user_id)
+    SELECT 1, 'Living Room', 22.5, id FROM users WHERE username = 'admin'
+    UNION ALL
+    SELECT 2, 'Bedroom', 21.0, id FROM users WHERE username = 'admin'
+    ON CONFLICT (id) DO UPDATE SET user_id = COALESCE(rooms.user_id, EXCLUDED.user_id);
+`)
     if err != nil {
         log.Printf("⚠️ [PG SEED WARNING] Failed to seed default rooms: %v", err)
     } else {

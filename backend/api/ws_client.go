@@ -49,8 +49,8 @@ func extractWSToken(r *http.Request) (token string, selectedProtocol string) {
 		}
 	}
 
-	// 3. Query-параметр ?token=<token> (для стандартного браузерного WebSocket)
-	return strings.TrimSpace(r.URL.Query().Get("token")), ""
+	// Query-параметр ?token= намеренно не поддерживается, чтобы токен не попадал в логи и историю.
+	return "", ""
 }
 
 func ServeWS(hub *Hub, w http.ResponseWriter, r *http.Request) {

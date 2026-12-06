@@ -1,9 +1,17 @@
 import { RoomData, UpdateResponse } from "../types/telemetry";
+import { DeviceData } from "../components/deviceCard";
 
 const API_URL = "http://127.0.0.1:8080";
 
 interface LoginResponse {
   token: string;
+}
+
+// RU: Ответ эндпоинта телеметрии с комнатами и физическими устройствами
+// EN: Telemetry endpoint response containing rooms and physical devices
+export interface TelemetryResponse {
+  rooms: RoomData[];
+  devices?: DeviceData[];
 }
 
 /**
@@ -34,9 +42,11 @@ export async function loginRequest(
 }
 
 /**
- * Fetches the latest sensor telemetry array from the backend.
+ * Fetches the latest sensor telemetry (rooms and devices) from the backend.
  */
-export async function fetchTelemetry(token: string): Promise<RoomData[]> {
+export async function fetchTelemetry(
+  token: string,
+): Promise<TelemetryResponse | RoomData[]> {
   const response = await fetch(`${API_URL}/telemetry`, {
     method: "GET",
     headers: {
@@ -52,7 +62,7 @@ export async function fetchTelemetry(token: string): Promise<RoomData[]> {
     throw new Error("Server error while fetching telemetry");
   }
 
-  return (await response.json()) as RoomData[];
+  return (await response.json()) as TelemetryResponse | RoomData[];
 }
 
 /**

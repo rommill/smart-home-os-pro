@@ -31,7 +31,7 @@ type TelemetryPayload struct {
 var (
 	mongoCollection *mongo.Collection
 	postgresDB      *sql.DB
-	wsHub           *api.Hub // RU: Ссылка на WebSocket Hub для трансляции данных / EN: Reference to WebSocket Hub for broadcasting
+	wsHub           *api.Hub // RU: Ссылка на WebSocket Hub для адресной доставки данных владельцу
 )
 
 var messagePubHandler mqtt.MessageHandler = func(client mqtt.Client, msg mqtt.Message) {
@@ -83,32 +83,51 @@ var messagePubHandler mqtt.MessageHandler = func(client mqtt.Client, msg mqtt.Me
 
 	// 2. Обновление текущего состояния комнаты в PostgreSQL (для фронтенда)
 	// EN: 2. Update current room state in PostgreSQL (for frontend)
-	if postgresDB != nil && payload.SensorType == "temperature" {
-		if len(parts) >= 2 {
-			tempStr := fmt.Sprintf("%.1f", payload.Value)
+	if postgresDB != nil && payload.SensorType == "temperature" && roomName != "Unknown" {
+		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		defer cancel()
 
-			query := `
-				UPDATE rooms 
-				SET temperature = $1, last_update = NOW() 
-				WHERE name = $2 OR name->>'en' = $2 OR name->>'ru' = $2
-			`
-			res, err := postgresDB.Exec(query, tempStr, roomName)
-			if err != nil {
-				log.Printf("❌ [Postgres Error] Failed to update room %s: %v", roomName, err)
-			} else {
-				rows, _ := res.RowsAffected()
-				if rows > 0 {
-					log.Printf("🔄 [Postgres] Updated %s temperature to %s°C", roomName, tempStr)
-				}
+		tempStr := fmt.Sprintf("%.1f", payload.Value)
+		query := `
+			UPDATE rooms
+			SET temperature = $1, last_update = NOW()
+			WHERE name = $2
+		`
+		res, err := postgresDB.ExecContext(ctx, query, tempStr, roomName)
+		if err != nil {
+			log.Printf("❌ [Postgres Error] Failed to update room %s: %v", roomName, err)
+		} else {
+			rows, _ := res.RowsAffected()
+			if rows > 0 {
+				log.Printf("🔄 [Postgres] Updated %s temperature to %s°C", roomName, tempStr)
 			}
 		}
 	}
 
-	// 3. Отправка полученной телеметрии подключенным по WebSocket клиентам в реальном времени
-	// EN: 3. Broadcast received telemetry to connected WebSocket clients in real time
+	// 3. Адресная отправка телеметрии только владельцу комнаты по WebSocket
+	// EN: 3. Deliver telemetry only to the room owner over WebSocket
 	if wsHub != nil {
-		wsHub.BroadcastTelemetry(payload)
-		log.Printf("⚡ [WebSocket Broadcast] Sent live metric for device: %s", payload.DeviceID)
+		var ownerID sql.NullInt64
+		if postgresDB != nil && roomName != "Unknown" {
+			ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+			defer cancel()
+
+			err := postgresDB.QueryRowContext(
+				ctx,
+				`SELECT user_id FROM rooms WHERE name = $1 LIMIT 1`,
+				roomName,
+			).Scan(&ownerID)
+			if err != nil {
+				log.Printf("⚠️ [MQTT] Owner lookup failed for room %s: %v", roomName, err)
+			}
+		}
+
+		if ownerID.Valid {
+			wsHub.SendToUser(fmt.Sprintf("%d", ownerID.Int64), payload)
+			log.Printf("🔒 [WebSocket Targeted] Sent live metric for device %s to user_id=%d", payload.DeviceID, ownerID.Int64)
+		} else {
+			log.Printf("⛔ [WebSocket Skipped] Dropped live metric for device %s (room=%s has no valid owner)", payload.DeviceID, roomName)
+		}
 	}
 }
 
