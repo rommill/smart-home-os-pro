@@ -2,6 +2,8 @@
 # [RU] CI-пайплайн Smart Home OS Pro: тесты Spring Boot, Go, сборка Docker Compose и сквозная проверка стека
 name: Smart Home OS Pro CI
 
+# [EN] Trigger workflow on pushes to main/master/dev and pull requests to main/master
+# [RU] Запускаем пайплайн при пушах в main/master/dev и pull request в main/master
 on:
   push:
     branches: [main, master, dev]
@@ -9,13 +11,19 @@ on:
     branches: [main, master]
 
 jobs:
+  # [EN] Job 1: Build and run unit/integration tests for the Spring Boot backend
+  # [RU] Задача 1: Сборка и запуск тестов бэкенда на Spring Boot
   test-spring:
     name: Build & Test Spring Boot Backend
     runs-on: ubuntu-latest
     steps:
+      # [EN] Check out repository source code
+      # [RU] Выгружаем исходный код репозитория
       - name: Checkout repository
         uses: actions/checkout@v4
 
+      # [EN] Install JDK 21 (Temurin) with Gradle dependency caching
+      # [RU] Устанавливаем JDK 21 (Temurin) и включаем кэширование зависимостей Gradle
       - name: Set up JDK 21
         uses: actions/setup-java@v4
         with:
@@ -23,52 +31,74 @@ jobs:
           distribution: "temurin"
           cache: "gradle"
 
+      # [EN] Ensure Gradle wrapper script is executable
+      # [RU] Выдаём права на запуск скрипту Gradle wrapper
       - name: Grant execute permission for gradlew
         run: chmod +x backend-spring/gradlew
 
+      # [EN] Run Spring Boot test suite via Gradle
+      # [RU] Запускаем набор тестов Spring Boot через Gradle
       - name: Execute Gradle Tests
         run: ./backend-spring/gradlew -p backend-spring test
 
+  # [EN] Job 2: Test, lint, and vulnerability-scan the Go telemetry engine
+  # [RU] Задача 2: Тестирование, статический анализ и проверка уязвимостей Go-движка телеметрии
   test-go:
     name: Test & Scan Go Telemetry Engine
     runs-on: ubuntu-latest
     steps:
+      # [EN] Check out repository source code
+      # [RU] Выгружаем исходный код репозитория
       - name: Checkout repository
         uses: actions/checkout@v4
 
+      # [EN] Install Go 1.25 and cache Go modules using backend/go.sum
+      # [RU] Устанавливаем Go 1.25 и кэшируем модули по backend/go.sum
       - name: Set up Go 1.25
         uses: actions/setup-go@v5
         with:
           go-version: "1.25"
           cache-dependency-path: backend/go.sum
 
+      # [EN] Run Go tests with race detector enabled
+      # [RU] Запускаем тесты Go с включённым детектором гонок (-race)
       - name: Execute Go Tests
         run: |
           cd backend
           go test -v -race ./...
 
+      # [EN] Run go vet for static code correctness checks
+      # [RU] Запускаем go vet для базового статического анализа кода
       - name: Run Go Vet (Static Code Analysis)
         run: |
           cd backend
           go vet ./...
 
+      # [EN] Install and run golangci-lint for comprehensive code quality checks
+      # [RU] Устанавливаем и запускаем golangci-lint для расширенной проверки качества кода
       - name: Run golangci-lint
         run: |
           go install github.com/golangci/golangci-lint/cmd/golangci-lint@v1.64.0
           cd backend
           golangci-lint run
 
+      # [EN] Install and run govulncheck to scan Go dependencies for known vulnerabilities
+      # [RU] Устанавливаем и запускаем govulncheck для поиска известных уязвимостей в зависимостях Go
       - name: Run Go Vulnerability Check (govulncheck)
         run: |
           go install golang.org/x/vuln/cmd/govulncheck@latest
           cd backend
           govulncheck ./... || echo "govulncheck completed with advisories"
 
+  # [EN] Job 3: Build Docker services, verify healthchecks, test MQTT ACLs, and smoke-test HTTP API
+  # [RU] Задача 3: Сборка Docker-сервисов, ожидание healthcheck, проверка MQTT ACL и smoke-тест HTTP API
   docker-integration:
     name: Build & Run End-to-End Stack Integration Test
     needs: [test-spring, test-go]
     runs-on: ubuntu-latest
     steps:
+      # [EN] Check out repository source code
+      # [RU] Выгружаем исходный код репозитория
       - name: Checkout repository
         uses: actions/checkout@v4
 
@@ -95,9 +125,13 @@ jobs:
             'GF_SECURITY_ADMIN_USER=admin' \
             'GF_SECURITY_ADMIN_PASSWORD=ci_test_grafana_password' > .env
 
+      # [EN] Set up Docker Buildx for multi-platform/fast container builds
+      # [RU] Настраиваем Docker Buildx для сборки контейнеров
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@v3
 
+      # [EN] Validate docker-compose.yml syntax and build core stack images
+      # [RU] Проверяем валидность docker-compose.yml и собираем образы базового стека
       - name: Validate Compose Config & Build Services
         run: |
           docker compose config --quiet
@@ -119,19 +153,22 @@ jobs:
           . ./.env
           set +a
 
-          # 1. Device user CAN publish telemetry to permitted topic
-          # 1. Пользователь устройства МОЖЕТ публиковать телеметрию в разрешённый топик
+          # 1. Device user CAN publish telemetry to permitted topic (QoS 1 requires PUBACK)
+          # 1. Пользователь устройства МОЖЕТ публиковать телеметрию в разрешённый топик (QoS 1 ждёт PUBACK)
           docker compose exec -T broker mosquitto_pub -h 127.0.0.1 -p 1883 \
             -u "$MQTT_DEVICE_USER" -P "$MQTT_DEVICE_PASSWORD" \
+            -q 1 \
             -t "home/Living Room/telemetry" \
             -m '{"device_id":"ci-sensor-1","sensor_type":"temperature","value":22.4,"unit":"C"}'
 
-          # 2. Device user MUST NOT be allowed to write to health/check
-          # 2. Пользователь устройства НЕ ДОЛЖЕН иметь права записи в health/check
+          # 2. Device user MUST NOT be allowed to write to health/check (QoS 1 fails on ACL deny)
+          # 2. Пользователь устройства НЕ ДОЛЖЕН иметь права записи в health/check (QoS 1 вернёт ошибку при отказе ACL)
           if docker compose exec -T broker mosquitto_pub -h 127.0.0.1 -p 1883 \
             -u "$MQTT_DEVICE_USER" -P "$MQTT_DEVICE_PASSWORD" \
-            -t "health/check" -m "unauthorized-ping" 2>/dev/null; then
+            -q 1 \
+            -t "health/check" -m "unauthorized-ping"; then
             echo "ERROR: Device user unexpectedly succeeded writing to health/check" >&2
+            docker compose logs broker
             exit 1
           fi
           echo "MQTT ACL check passed: device role restricted as expected"
