@@ -153,19 +153,19 @@ jobs:
           . ./.env
           set +a
 
-          # 1. Device user CAN publish telemetry to permitted topic (QoS 1 requires PUBACK)
-          # 1. Пользователь устройства МОЖЕТ публиковать телеметрию в разрешённый топик (QoS 1 ждёт PUBACK)
+          # 1. Device user CAN publish telemetry to permitted topic (MQTT v5 + QoS 1 requires PUBACK)
+          # 1. Пользователь устройства МОЖЕТ публиковать телеметрию в разрешённый топик (MQTT v5 + QoS 1 ждёт PUBACK)
           docker compose exec -T broker mosquitto_pub -h 127.0.0.1 -p 1883 \
             -u "$MQTT_DEVICE_USER" -P "$MQTT_DEVICE_PASSWORD" \
-            -q 1 \
+            -V 5 -q 1 \
             -t "home/Living Room/telemetry" \
             -m '{"device_id":"ci-sensor-1","sensor_type":"temperature","value":22.4,"unit":"C"}'
 
-          # 2. Device user MUST NOT be allowed to write to health/check (QoS 1 fails on ACL deny)
-          # 2. Пользователь устройства НЕ ДОЛЖЕН иметь права записи в health/check (QoS 1 вернёт ошибку при отказе ACL)
+          # 2. Device user MUST NOT be allowed to write to health/check (MQTT v5 + QoS 1 fails on ACL deny)
+          # 2. Пользователь устройства НЕ ДОЛЖЕН иметь права записи в health/check (MQTT v5 + QoS 1 вернёт ошибку при отказе ACL)
           if docker compose exec -T broker mosquitto_pub -h 127.0.0.1 -p 1883 \
             -u "$MQTT_DEVICE_USER" -P "$MQTT_DEVICE_PASSWORD" \
-            -q 1 \
+            -V 5 -q 1 \
             -t "health/check" -m "unauthorized-ping"; then
             echo "ERROR: Device user unexpectedly succeeded writing to health/check" >&2
             docker compose logs broker
