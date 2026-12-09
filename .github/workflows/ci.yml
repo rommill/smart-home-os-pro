@@ -144,8 +144,8 @@ jobs:
           docker compose up -d --wait db_relational db_nosql mqtt_passwd_init broker backend_go
           docker compose ps
 
-      # [EN] Verify MQTT ACL enforcement and live backend HTTP endpoint
-      # [RU] Проверяем правила MQTT ACL и отклик живого HTTP-эндпоинта бэкенда
+      # [EN] Verify MQTT ACL enforcement and live backend readiness endpoint
+      # [RU] Проверяем правила MQTT ACL и отклик эндпоинта готовности бэкенда
       - name: Run End-to-End Smoke & ACL Checks
         run: |
           set -eu
@@ -175,13 +175,13 @@ jobs:
           fi
           echo "MQTT ACL check passed: device role restricted as expected"
 
-          # 3. Backend HTTP endpoint responds (unauthenticated request should be 401/403, not 5xx or refused)
-          # 3. HTTP-эндпоинт бэкенда отвечает (без токена ожидаем 401/403, но не отказ соединения или 5xx)
-          code=$(curl -s -o /dev/null -w "%{http_code}" http://127.0.0.1:8080/api/v1/rooms || true)
-          echo "Backend /api/v1/rooms HTTP status: $code"
-          if [ "$code" != "401" ] && [ "$code" != "403" ] && [ "$code" != "200" ]; then
+          # 3. Backend readiness endpoint responds with HTTP 200
+          # 3. Эндпоинт готовности бэкенда отвечает статусом HTTP 200
+          code=$(curl -s -o /dev/null -w "%{http_code}" http://127.0.0.1:8080/readyz || true)
+          echo "Backend /readyz HTTP status: $code"
+          if [ "$code" != "200" ]; then
             docker compose logs backend_go
-            echo "ERROR: Unexpected HTTP status from backend_go: $code" >&2
+            echo "ERROR: Unexpected HTTP status from backend_go /readyz: $code" >&2
             exit 1
           fi
 
