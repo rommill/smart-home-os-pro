@@ -33,6 +33,7 @@ services:
       POSTGRES_DB: ${POSTGRES_DB:-smart_home_db}
     volumes:
       - postgres_data:/var/lib/postgresql/data
+      - ./backend/db/init.sql:/docker-entrypoint-initdb.d/01-init.sql:ro
     healthcheck:
       test:
         [
