@@ -197,7 +197,7 @@ func main() {
 		log.Printf("⚠️ Error disconnecting MongoDB: %v", err)
 	}
 
-	if mqttClient != nil && mqttClient.IsConnected() {
+	if mqttClient.IsConnected() {
 		mqttClient.Disconnect(250)
 	}
 
