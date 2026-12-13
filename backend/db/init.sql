@@ -14,13 +14,17 @@ CREATE TABLE IF NOT EXISTS rooms (
     id SERIAL PRIMARY KEY,
     name VARCHAR(100) NOT NULL,
     target_temperature NUMERIC(4,2) DEFAULT 22.0,
+    temperature VARCHAR(20),
+    last_update TIMESTAMPTZ,
     user_id INTEGER REFERENCES users(id)
 );
 
+ALTER TABLE rooms ADD COLUMN IF NOT EXISTS temperature VARCHAR(20);
+ALTER TABLE rooms ADD COLUMN IF NOT EXISTS last_update TIMESTAMPTZ;
 ALTER TABLE rooms ADD COLUMN IF NOT EXISTS user_id INTEGER REFERENCES users(id);
 
 INSERT INTO users (username, password_hash, role)
-VALUES ('admin', 'password', 'admin')
+VALUES ('admin', '<$2a$10$B.FCQS.sUd9kkysHq/6iiurDyeHbOoazSUfKgG6zzkjUJD9SYpXlO>', 'admin')
 ON CONFLICT (username) DO NOTHING;
 
 INSERT INTO rooms (id, name, target_temperature, user_id)
