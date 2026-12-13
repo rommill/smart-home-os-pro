@@ -32,6 +32,7 @@ var (
 	mongoCollection *mongo.Collection
 	postgresDB      *sql.DB
 	wsHub           *api.Hub // RU: Ссылка на WebSocket Hub для адресной доставки данных владельцу
+	mqttClient      mqtt.Client
 )
 
 var messagePubHandler mqtt.MessageHandler = func(client mqtt.Client, msg mqtt.Message) {
@@ -148,6 +149,12 @@ var connectLostHandler mqtt.ConnectionLostHandler = func(client mqtt.Client, err
 	log.Printf("⚠️ [MQTT Warning] Connection lost: %v", err)
 }
 
+// IsConnected returns whether the MQTT client is currently connected to the broker
+// RU: IsConnected возвращает актуальное состояние подключения к MQTT-брокеру
+func IsConnected() bool {
+	return mqttClient != nil && mqttClient.IsConnected()
+}
+
 // InitMQTT принимает параметры для Mongo, Postgres и WebSocket Hub
 // EN: InitMQTT accepts parameters for Mongo, Postgres, and WebSocket Hub
 func InitMQTT(coll *mongo.Collection, db *sql.DB, hub *api.Hub) mqtt.Client {
@@ -183,6 +190,7 @@ func InitMQTT(coll *mongo.Collection, db *sql.DB, hub *api.Hub) mqtt.Client {
 	opts.SetAutoReconnect(true)
 
 	client := mqtt.NewClient(opts)
+	mqttClient = client
 	if token := client.Connect(); token.Wait() && token.Error() != nil {
 		log.Printf("❌ [MQTT Error] Failed to connect: %v", token.Error())
 	}

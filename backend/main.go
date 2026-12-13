@@ -97,7 +97,7 @@ func main() {
 
 	// RU: Инициализируем MQTT подписчик и передаем wsHub для рассылки сообщений
 	// EN: Initialize MQTT subscriber and pass wsHub for message broadcasting
-	_ = mqtt.InitMQTT(mongoColl, pgDB, wsHub)
+	mqttClient := mqtt.InitMQTT(mongoColl, pgDB, wsHub)
 
 	r := gin.Default()
 	r.Use(api.PrometheusMiddleware())
@@ -111,38 +111,9 @@ func main() {
 		c.JSON(http.StatusOK, gin.H{"status": "UP"})
 	})
 
-	// RU: Readiness probe: проверяет доступность баз данных перед приемом трафика
-	// EN: Readiness probe: verifies DB connectivity before serving traffic
-	r.GET("/readyz", func(c *gin.Context) {
-		ctx, cancel := context.WithTimeout(c.Request.Context(), 2*time.Second)
-		defer cancel()
-
-		// RU: Проверка подключения к PostgreSQL
-		// EN: Check PostgreSQL connection health
-		if err := pgDB.PingContext(ctx); err != nil {
-			c.JSON(http.StatusServiceUnavailable, gin.H{
-				"status": "DOWN",
-				"error":  "PostgreSQL unavailable: " + err.Error(),
-			})
-			return
-		}
-
-		// RU: Проверка подключения к MongoDB
-		// EN: Check MongoDB connection health
-		if err := mongoClient.Ping(ctx, nil); err != nil {
-			c.JSON(http.StatusServiceUnavailable, gin.H{
-				"status": "DOWN",
-				"error":  "MongoDB unavailable: " + err.Error(),
-			})
-			return
-		}
-
-		c.JSON(http.StatusOK, gin.H{
-			"status":   "READY",
-			"postgres": "connected",
-			"mongodb":  "connected",
-		})
-	})
+	// RU: Readiness probe вынесен в пакет api для чистоты main.go и удобства тестирования
+	// EN: Readiness probe is extracted to package api to keep main.go lean and testable
+	r.GET("/readyz", api.Readyz(pgDB, mongoClient, mqtt.IsConnected))
 
 	// --- Prometheus Metrics Endpoint ---
 	r.GET("/metrics", gin.WrapH(promhttp.Handler()))
@@ -215,15 +186,19 @@ func main() {
 		log.Fatalf("❌ Server forced to shutdown: %v", err)
 	}
 
-	// RU: Безопасное закрытие пулов соединений с базами данных
-	// EN: Safely close database connection pools after HTTP server shutdown
-	log.Println("🔌 Closing database connections...")
+	// RU: Безопасное закрытие пулов соединений с базами данных и MQTT
+	// EN: Safely close database connection pools and MQTT after HTTP server shutdown
+	log.Println("🔌 Closing database and MQTT connections...")
 	pgDB.Close()
 
 	mongoCtx, mongoCancel := context.WithTimeout(context.Background(), 3*time.Second)
 	defer mongoCancel()
 	if err := mongoClient.Disconnect(mongoCtx); err != nil {
 		log.Printf("⚠️ Error disconnecting MongoDB: %v", err)
+	}
+
+	if mqttClient != nil && mqttClient.IsConnected() {
+		mqttClient.Disconnect(250)
 	}
 
 	log.Println("✅ Server exited cleanly")
