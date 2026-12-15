@@ -35,8 +35,8 @@ var upgrader = websocket.Upgrader{
 	},
 }
 
-// BroadcastEvent описывает событие, которое при необходимости можно адресовать конкретному пользователю или роли.
-type BroadcastEvent struct {
+// TargetedEvent описывает событие, адресованное конкретному пользователю или роли.
+type TargetedEvent struct {
 	TargetUserID string      `json:"-"`
 	TargetRole   string      `json:"-"`
 	Payload      interface{} `json:"payload"`
@@ -44,8 +44,7 @@ type BroadcastEvent struct {
 
 type Hub struct {
 	clients    map[*Client]bool
-	broadcast  chan []byte
-	targeted   chan BroadcastEvent
+	targeted   chan TargetedEvent
 	register   chan *Client
 	unregister chan *Client
 	mu         sync.Mutex
@@ -54,8 +53,7 @@ type Hub struct {
 func NewHub() *Hub {
 	return &Hub{
 		clients:    make(map[*Client]bool),
-		broadcast:  make(chan []byte, 256),
-		targeted:   make(chan BroadcastEvent, 256),
+		targeted:   make(chan TargetedEvent, 256),
 		register:   make(chan *Client),
 		unregister: make(chan *Client),
 	}
@@ -108,13 +106,6 @@ func (h *Hub) Run() {
 			}
 			h.mu.Unlock()
 
-		case message := <-h.broadcast:
-			h.mu.Lock()
-			for client := range h.clients {
-				h.deliverToClientLocked(client, message)
-			}
-			h.mu.Unlock()
-
 		case event := <-h.targeted:
 			raw, err := json.Marshal(event.Payload)
 			if err != nil {
@@ -137,22 +128,12 @@ func (h *Hub) Run() {
 	}
 }
 
-// BroadcastTelemetry отправляет телеметрию подключённым авторизованным клиентам.
-func (h *Hub) BroadcastTelemetry(data interface{}) {
-	bytes, err := json.Marshal(data)
-	if err != nil {
-		log.Printf("[WS] Ошибка маршалинга данных: %v", err)
-		return
-	}
-	h.broadcast <- bytes
-}
-
 // SendToUser отправляет сообщение только активным соединениям конкретного пользователя.
 func (h *Hub) SendToUser(userID string, data interface{}) {
 	if strings.TrimSpace(userID) == "" {
 		return
 	}
-	h.targeted <- BroadcastEvent{
+	h.targeted <- TargetedEvent{
 		TargetUserID: userID,
 		Payload:      data,
 	}
