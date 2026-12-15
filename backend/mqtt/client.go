@@ -28,6 +28,12 @@ type TelemetryPayload struct {
 	Metadata   map[string]interface{} `json:"metadata,omitempty" bson:"metadata,omitempty"`
 }
 
+type deviceOwnership struct {
+	RoomID   int64
+	UserID   int64
+	RoomName string
+}
+
 var (
 	mongoCollection *mongo.Collection
 	postgresDB      *sql.DB
@@ -35,11 +41,29 @@ var (
 	mqttClient      mqtt.Client
 )
 
+func resolveDeviceOwnership(ctx context.Context, db *sql.DB, deviceID string) (deviceOwnership, error) {
+	var own deviceOwnership
+	err := db.QueryRowContext(
+		ctx,
+		`SELECT d.room_id, d.user_id, r.name
+		 FROM devices d
+		 JOIN rooms r ON r.id = d.room_id
+		 WHERE d.device_id = $1`,
+		deviceID,
+	).Scan(&own.RoomID, &own.UserID, &own.RoomName)
+	return own, err
+}
+
 var messagePubHandler mqtt.MessageHandler = func(client mqtt.Client, msg mqtt.Message) {
 	var payload TelemetryPayload
 	err := json.Unmarshal(msg.Payload(), &payload)
 	if err != nil {
 		log.Printf("⚠️ [MQTT Error] Failed to parse payload from topic %s: %v", msg.Topic(), err)
+		return
+	}
+
+	if strings.TrimSpace(payload.DeviceID) == "" {
+		log.Printf("⚠️ [MQTT Dropped] Missing device_id in topic %s", msg.Topic())
 		return
 	}
 
@@ -50,31 +74,61 @@ var messagePubHandler mqtt.MessageHandler = func(client mqtt.Client, msg mqtt.Me
 	log.Printf("📡 [MQTT Received] Topic: %s | Device: %s | %s: %.2f %s",
 		msg.Topic(), payload.DeviceID, payload.SensorType, payload.Value, payload.Unit)
 
-	// Извлекаем имя комнаты из топика (например, "home/Bedroom/telemetry" -> "Bedroom")
-	// EN: Extract room name from topic "home/Bedroom/telemetry"
 	parts := strings.Split(msg.Topic(), "/")
-	roomName := "Unknown"
-	if len(parts) >= 2 {
-		roomName = parts[1]
+	topicRoomName := ""
+	if len(parts) >= 2 && parts[1] != "" && parts[1] != "+" {
+		topicRoomName = parts[1]
+	}
+
+	var (
+		own      deviceOwnership
+		hasOwner bool
+	)
+
+	if postgresDB != nil {
+		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		resolved, err := resolveDeviceOwnership(ctx, postgresDB, payload.DeviceID)
+		cancel()
+
+		if err != nil {
+			log.Printf("⛔ [MQTT Ownership Denied] Unknown or unbound device_id=%s (topic=%s): %v",
+				payload.DeviceID, msg.Topic(), err)
+			return
+		}
+
+		if topicRoomName != "" && !strings.EqualFold(topicRoomName, resolved.RoomName) {
+			log.Printf("⛔ [MQTT Topic Mismatch] device_id=%s belongs to room=%q (id=%d), got topic room=%q",
+				payload.DeviceID, resolved.RoomName, resolved.RoomID, topicRoomName)
+			return
+		}
+
+		own = resolved
+		hasOwner = true
+	}
+
+	metricRoomLabel := topicRoomName
+	if hasOwner && own.RoomName != "" {
+		metricRoomLabel = own.RoomName
+	}
+	if metricRoomLabel == "" {
+		metricRoomLabel = "Unknown"
 	}
 
 	// 0. Обновление Prometheus-метрики для Grafana
-	// EN: 0. Update Prometheus metrics for Grafana dashboard
 	metrics.ProcessedTelemetryTotal.Inc()
 
 	if payload.SensorType == "temperature" {
-		metrics.RoomTemperature.WithLabelValues(roomName).Set(payload.Value)
+		metrics.RoomTemperature.WithLabelValues(metricRoomLabel).Set(payload.Value)
 	} else if payload.SensorType == "humidity" {
-		metrics.RoomHumidity.WithLabelValues(roomName).Set(payload.Value)
+		metrics.RoomHumidity.WithLabelValues(metricRoomLabel).Set(payload.Value)
 	}
 
 	// 1. Сохранение сырой телеметрии в MongoDB (история)
-	// EN: 1. Save raw telemetry to MongoDB (history)
 	if mongoCollection != nil {
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-		defer cancel()
-
 		_, err := mongoCollection.InsertOne(ctx, payload)
+		cancel()
+
 		if err != nil {
 			log.Printf("❌ [MongoDB Error] Failed to insert telemetry: %v", err)
 		} else {
@@ -82,52 +136,36 @@ var messagePubHandler mqtt.MessageHandler = func(client mqtt.Client, msg mqtt.Me
 		}
 	}
 
-	// 2. Обновление текущего состояния комнаты в PostgreSQL (для фронтенда)
-	// EN: 2. Update current room state in PostgreSQL (for frontend)
-	if postgresDB != nil && payload.SensorType == "temperature" && roomName != "Unknown" {
+	// 2. Обновление текущего состояния комнаты строго по room_id + user_id
+	if postgresDB != nil && hasOwner && payload.SensorType == "temperature" {
 		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
-		defer cancel()
-
 		tempStr := fmt.Sprintf("%.1f", payload.Value)
 		query := `
 			UPDATE rooms
 			SET temperature = $1, last_update = NOW()
-			WHERE name = $2
+			WHERE id = $2 AND user_id = $3
 		`
-		res, err := postgresDB.ExecContext(ctx, query, tempStr, roomName)
+		res, err := postgresDB.ExecContext(ctx, query, tempStr, own.RoomID, own.UserID)
+		cancel()
+
 		if err != nil {
-			log.Printf("❌ [Postgres Error] Failed to update room %s: %v", roomName, err)
+			log.Printf("❌ [Postgres Error] Failed to update room id=%d: %v", own.RoomID, err)
 		} else {
 			rows, _ := res.RowsAffected()
 			if rows > 0 {
-				log.Printf("🔄 [Postgres] Updated %s temperature to %s°C", roomName, tempStr)
+				log.Printf("🔄 [Postgres] Updated room id=%d (%s) temperature to %s°C for user_id=%d",
+					own.RoomID, own.RoomName, tempStr, own.UserID)
 			}
 		}
 	}
 
-	// 3. Адресная отправка телеметрии только владельцу комнаты по WebSocket
-	// EN: 3. Deliver telemetry only to the room owner over WebSocket
+	// 3. Адресная отправка телеметрии только владельцу устройства/комнаты по WebSocket
 	if wsHub != nil {
-		var ownerID sql.NullInt64
-		if postgresDB != nil && roomName != "Unknown" {
-			ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
-			defer cancel()
-
-			err := postgresDB.QueryRowContext(
-				ctx,
-				`SELECT user_id FROM rooms WHERE name = $1 LIMIT 1`,
-				roomName,
-			).Scan(&ownerID)
-			if err != nil {
-				log.Printf("⚠️ [MQTT] Owner lookup failed for room %s: %v", roomName, err)
-			}
-		}
-
-		if ownerID.Valid {
-			wsHub.SendToUser(fmt.Sprintf("%d", ownerID.Int64), payload)
-			log.Printf("🔒 [WebSocket Targeted] Sent live metric for device %s to user_id=%d", payload.DeviceID, ownerID.Int64)
+		if hasOwner && own.UserID > 0 {
+			wsHub.SendToUser(fmt.Sprintf("%d", own.UserID), payload)
+			log.Printf("🔒 [WebSocket Targeted] Sent live metric for device %s to user_id=%d", payload.DeviceID, own.UserID)
 		} else {
-			log.Printf("⛔ [WebSocket Skipped] Dropped live metric for device %s (room=%s has no valid owner)", payload.DeviceID, roomName)
+			log.Printf("⛔ [WebSocket Skipped] Dropped live metric for device %s (no verified owner)", payload.DeviceID)
 		}
 	}
 }
@@ -150,13 +188,11 @@ var connectLostHandler mqtt.ConnectionLostHandler = func(client mqtt.Client, err
 }
 
 // IsConnected returns whether the MQTT client is currently connected to the broker
-// RU: IsConnected возвращает актуальное состояние подключения к MQTT-брокеру
 func IsConnected() bool {
 	return mqttClient != nil && mqttClient.IsConnected()
 }
 
 // InitMQTT принимает параметры для Mongo, Postgres и WebSocket Hub
-// EN: InitMQTT accepts parameters for Mongo, Postgres, and WebSocket Hub
 func InitMQTT(coll *mongo.Collection, db *sql.DB, hub *api.Hub) mqtt.Client {
 	mongoCollection = coll
 	postgresDB = db
