@@ -14,6 +14,8 @@ import (
 	"smart-home/metrics"
 
 	mqtt "github.com/eclipse/paho.mqtt.golang"
+	"go.mongodb.org/mongo-driver/bson"
+	"go.mongodb.org/mongo-driver/bson/primitive"
 	"go.mongodb.org/mongo-driver/mongo"
 )
 
@@ -54,10 +56,55 @@ func resolveDeviceOwnership(ctx context.Context, db *sql.DB, deviceID string) (d
 	return own, err
 }
 
+func extractTopicRoomName(topic string) string {
+	parts := strings.Split(topic, "/")
+	if len(parts) >= 2 && parts[1] != "" && parts[1] != "+" {
+		return parts[1]
+	}
+	return ""
+}
+
+func insertTelemetryMongo(ctx context.Context, coll *mongo.Collection, payload TelemetryPayload, roomID int64) error {
+	doc := bson.M{
+		"device_id":   payload.DeviceID,
+		"sensor_type": payload.SensorType,
+		"value":       payload.Value,
+		"unit":        payload.Unit,
+		"timestamp":   primitive.NewDateTimeFromTime(time.Unix(payload.Timestamp, 0)),
+	}
+	if roomID > 0 {
+		doc["room_id"] = roomID
+	}
+	if len(payload.Metadata) > 0 {
+		doc["metadata"] = payload.Metadata
+	}
+
+	_, err := coll.InsertOne(ctx, doc)
+	return err
+}
+
+func updateRoomTemperaturePG(ctx context.Context, db *sql.DB, own deviceOwnership, value float64) error {
+	tempStr := fmt.Sprintf("%.1f", value)
+	query := `
+		UPDATE rooms
+		SET temperature = $1, last_update = NOW()
+		WHERE id = $2 AND user_id = $3
+	`
+	res, err := db.ExecContext(ctx, query, tempStr, own.RoomID, own.UserID)
+	if err != nil {
+		return err
+	}
+
+	if rows, err := res.RowsAffected(); err == nil && rows > 0 {
+		log.Printf("🔄 [Postgres] Updated room id=%d (%s) temperature to %s°C for user_id=%d",
+			own.RoomID, own.RoomName, tempStr, own.UserID)
+	}
+	return nil
+}
+
 var messagePubHandler mqtt.MessageHandler = func(client mqtt.Client, msg mqtt.Message) {
 	var payload TelemetryPayload
-	err := json.Unmarshal(msg.Payload(), &payload)
-	if err != nil {
+	if err := json.Unmarshal(msg.Payload(), &payload); err != nil {
 		log.Printf("⚠️ [MQTT Error] Failed to parse payload from topic %s: %v", msg.Topic(), err)
 		return
 	}
@@ -74,11 +121,7 @@ var messagePubHandler mqtt.MessageHandler = func(client mqtt.Client, msg mqtt.Me
 	log.Printf("📡 [MQTT Received] Topic: %s | Device: %s | %s: %.2f %s",
 		msg.Topic(), payload.DeviceID, payload.SensorType, payload.Value, payload.Unit)
 
-	parts := strings.Split(msg.Topic(), "/")
-	topicRoomName := ""
-	if len(parts) >= 2 && parts[1] != "" && parts[1] != "+" {
-		topicRoomName = parts[1]
-	}
+	topicRoomName := extractTopicRoomName(msg.Topic())
 
 	var (
 		own      deviceOwnership
@@ -123,39 +166,27 @@ var messagePubHandler mqtt.MessageHandler = func(client mqtt.Client, msg mqtt.Me
 		metrics.RoomHumidity.WithLabelValues(metricRoomLabel).Set(payload.Value)
 	}
 
-	// 1. Сохранение сырой телеметрии в MongoDB (история)
+	// 1. Сохранение сырой телеметрии в MongoDB в едином формате (DateTime)
 	if mongoCollection != nil {
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-		_, err := mongoCollection.InsertOne(ctx, payload)
+		err := insertTelemetryMongo(ctx, mongoCollection, payload, own.RoomID)
 		cancel()
 
 		if err != nil {
 			log.Printf("❌ [MongoDB Error] Failed to insert telemetry: %v", err)
 		} else {
-			log.Printf("💾 [MongoDB] Ingested telemetry for device: %s", payload.DeviceID)
+			log.Printf("💾 [MongoDB] Ingested telemetry for device: %s (room_id=%d)", payload.DeviceID, own.RoomID)
 		}
 	}
 
 	// 2. Обновление текущего состояния комнаты строго по room_id + user_id
 	if postgresDB != nil && hasOwner && payload.SensorType == "temperature" {
 		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
-		tempStr := fmt.Sprintf("%.1f", payload.Value)
-		query := `
-			UPDATE rooms
-			SET temperature = $1, last_update = NOW()
-			WHERE id = $2 AND user_id = $3
-		`
-		res, err := postgresDB.ExecContext(ctx, query, tempStr, own.RoomID, own.UserID)
+		err := updateRoomTemperaturePG(ctx, postgresDB, own, payload.Value)
 		cancel()
 
 		if err != nil {
 			log.Printf("❌ [Postgres Error] Failed to update room id=%d: %v", own.RoomID, err)
-		} else {
-			rows, _ := res.RowsAffected()
-			if rows > 0 {
-				log.Printf("🔄 [Postgres] Updated room id=%d (%s) temperature to %s°C for user_id=%d",
-					own.RoomID, own.RoomName, tempStr, own.UserID)
-			}
 		}
 	}
 
