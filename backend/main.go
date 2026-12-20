@@ -53,6 +53,7 @@ func main() {
 				log.Println("✅ PostgreSQL connected successfully!")
 				break
 			}
+			_ = pgDB.Close()
 		}
 
 		log.Printf("⚠️ PostgreSQL is starting up (attempt %d/15): %v. Retrying in 2s...", i, err)
@@ -79,6 +80,9 @@ func main() {
 				log.Println("✅ MongoDB connected successfully!")
 				break
 			}
+			disconnectCtx, disconnectCancel := context.WithTimeout(context.Background(), 3*time.Second)
+			_ = mongoClient.Disconnect(disconnectCtx)
+			disconnectCancel()
 		}
 
 		log.Printf("⚠️ MongoDB is starting up (attempt %d/15): %v. Retrying in 2s...", i, err)
@@ -90,13 +94,13 @@ func main() {
 
 	mongoColl := mongoClient.Database("smart_home").Collection("telemetry")
 
-	// RU: Создаем и запускаем WebSocket Hub для рассылки данных в реальном времени
-	// EN: Create and start the WebSocket Hub for real-time data broadcasting
+	// RU: Создаем и запускаем WebSocket Hub для адресной доставки данных владельцам
+	// EN: Create and start the WebSocket Hub for targeted real-time delivery
 	wsHub := api.NewHub()
 	go wsHub.Run()
 
-	// RU: Инициализируем MQTT подписчик и передаем wsHub для рассылки сообщений
-	// EN: Initialize MQTT subscriber and pass wsHub for message broadcasting
+	// RU: Инициализируем MQTT подписчик и передаем wsHub для адресной доставки сообщений
+	// EN: Initialize MQTT subscriber and pass wsHub for targeted message delivery
 	mqttClient := mqtt.InitMQTT(mongoColl, pgDB, wsHub)
 
 	r := gin.Default()
@@ -111,9 +115,9 @@ func main() {
 		c.JSON(http.StatusOK, gin.H{"status": "UP"})
 	})
 
-	// RU: Readiness probe вынесен в пакет api для чистоты main.go и удобства тестирования
-	// EN: Readiness probe is extracted to package api to keep main.go lean and testable
-	r.GET("/readyz", api.Readyz(pgDB, mongoClient, mqtt.IsConnected))
+	// RU: Readiness probe проверяет PostgreSQL, MongoDB и готовность MQTT (подключение + подписку)
+	// EN: Readiness probe checks PostgreSQL, MongoDB, and MQTT readiness (connected + subscribed)
+	r.GET("/readyz", api.Readyz(pgDB, mongoClient, mqtt.IsReady))
 
 	// --- Prometheus Metrics Endpoint ---
 	r.GET("/metrics", gin.WrapH(promhttp.Handler()))
@@ -189,15 +193,21 @@ func main() {
 	// RU: Безопасное закрытие пулов соединений с базами данных и MQTT
 	// EN: Safely close database connection pools and MQTT after HTTP server shutdown
 	log.Println("🔌 Closing database and MQTT connections...")
-	pgDB.Close()
-
-	mongoCtx, mongoCancel := context.WithTimeout(context.Background(), 3*time.Second)
-	defer mongoCancel()
-	if err := mongoClient.Disconnect(mongoCtx); err != nil {
-		log.Printf("⚠️ Error disconnecting MongoDB: %v", err)
+	if pgDB != nil {
+		if err := pgDB.Close(); err != nil {
+			log.Printf("⚠️ Error closing PostgreSQL: %v", err)
+		}
 	}
 
-	if mqttClient.IsConnected() {
+	if mongoClient != nil {
+		mongoCtx, mongoCancel := context.WithTimeout(context.Background(), 3*time.Second)
+		if err := mongoClient.Disconnect(mongoCtx); err != nil {
+			log.Printf("⚠️ Error disconnecting MongoDB: %v", err)
+		}
+		mongoCancel()
+	}
+
+	if mqttClient != nil && mqttClient.IsConnected() {
 		mqttClient.Disconnect(250)
 	}
 

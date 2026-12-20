@@ -8,6 +8,7 @@ import (
 	"log"
 	"os"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"smart-home/api"
@@ -41,6 +42,7 @@ var (
 	postgresDB      *sql.DB
 	wsHub           *api.Hub // RU: Ссылка на WebSocket Hub для адресной доставки данных владельцу
 	mqttClient      mqtt.Client
+	mqttSubscribed  atomic.Bool
 )
 
 func resolveDeviceOwnership(ctx context.Context, db *sql.DB, deviceID string) (deviceOwnership, error) {
@@ -208,19 +210,32 @@ var connectHandler mqtt.OnConnectHandler = func(client mqtt.Client) {
 	token := client.Subscribe(topic, 1, messagePubHandler)
 	token.Wait()
 	if token.Error() != nil {
+		mqttSubscribed.Store(false)
 		log.Printf("❌ [MQTT Error] Failed to subscribe to topic %s: %v", topic, token.Error())
 	} else {
+		mqttSubscribed.Store(true)
 		log.Printf("🎧 [MQTT] Subscribed to topic pattern: %s", topic)
 	}
 }
 
 var connectLostHandler mqtt.ConnectionLostHandler = func(client mqtt.Client, err error) {
+	mqttSubscribed.Store(false)
 	log.Printf("⚠️ [MQTT Warning] Connection lost: %v", err)
 }
 
-// IsConnected returns whether the MQTT client is currently connected to the broker
+// IsConnected returns whether the MQTT client is currently connected to the broker.
 func IsConnected() bool {
 	return mqttClient != nil && mqttClient.IsConnected()
+}
+
+// IsSubscribed returns whether the telemetry topic subscription is currently active.
+func IsSubscribed() bool {
+	return mqttSubscribed.Load()
+}
+
+// IsReady returns true only when connected to the broker and subscribed to telemetry.
+func IsReady() bool {
+	return IsConnected() && IsSubscribed()
 }
 
 // InitMQTT принимает параметры для Mongo, Postgres и WebSocket Hub
@@ -228,6 +243,7 @@ func InitMQTT(coll *mongo.Collection, db *sql.DB, hub *api.Hub) mqtt.Client {
 	mongoCollection = coll
 	postgresDB = db
 	wsHub = hub
+	mqttSubscribed.Store(false)
 
 	brokerURL := os.Getenv("MQTT_BROKER")
 	if brokerURL == "" {
@@ -259,6 +275,7 @@ func InitMQTT(coll *mongo.Collection, db *sql.DB, hub *api.Hub) mqtt.Client {
 	client := mqtt.NewClient(opts)
 	mqttClient = client
 	if token := client.Connect(); token.Wait() && token.Error() != nil {
+		mqttSubscribed.Store(false)
 		log.Printf("❌ [MQTT Error] Failed to connect: %v", token.Error())
 	}
 
