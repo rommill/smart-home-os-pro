@@ -1,13 +1,14 @@
-# Python 
+# Python
 venv/
 .venv/
 __pycache__/
 *.pyc
 
-# Environment Secrets
+# Environment & Secrets
 .env
 *.env.local
 .env.production
+cookies.txt
 backend/mosquitto/password_file
 
 # System Files
@@ -17,21 +18,20 @@ Thumbs.db
 # Go Build Artifacts
 backend/backend
 backend/main
+backend/smart-home
 main
 *.exe
 *.bin
 *.out
 
-# Frontend Dependency & Build Trashes
+# Frontend Dependency & Build Artifacts
 node_modules/
 dist/
 .pnpm-debug.log
 
-# ==========================================
 # Java & Gradle Artifacts (backend-spring)
-# ==========================================
 backend-spring/.gradle/
 backend-spring/build/
 backend-spring/bin/
 backend-spring/out/
-backend-spring/.idea/backend/mosquitto/password_file
+backend-spring/.idea/

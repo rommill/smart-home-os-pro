@@ -2,7 +2,9 @@ package mqtt
 
 import (
 	"context"
+	"crypto/sha256"
 	"database/sql"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"log"
@@ -12,6 +14,7 @@ import (
 	"time"
 
 	"smart-home/api"
+	"smart-home/db"
 	"smart-home/metrics"
 
 	mqtt "github.com/eclipse/paho.mqtt.golang"
@@ -20,8 +23,8 @@ import (
 	"go.mongodb.org/mongo-driver/mongo"
 )
 
-// TelemetryPayload represents incoming sensor metrics from devices
-// RU: TelemetryPayload представляет входящие метрики с датчиков устройств
+// RU: TelemetryPayload представляет входящие метрики от датчиков устройств
+// EN: TelemetryPayload represents incoming sensor metrics from devices
 type TelemetryPayload struct {
 	DeviceID   string                 `json:"device_id" bson:"device_id"`
 	SensorType string                 `json:"sensor_type" bson:"sensor_type"`
@@ -31,6 +34,8 @@ type TelemetryPayload struct {
 	Metadata   map[string]interface{} `json:"metadata,omitempty" bson:"metadata,omitempty"`
 }
 
+// RU: deviceOwnership хранит привязку устройства к комнате и владельцу
+// EN: deviceOwnership stores room and owner bindings for a device
 type deviceOwnership struct {
 	RoomID   int64
 	UserID   int64
@@ -40,14 +45,16 @@ type deviceOwnership struct {
 var (
 	mongoCollection *mongo.Collection
 	postgresDB      *sql.DB
-	wsHub           *api.Hub // RU: Ссылка на WebSocket Hub для адресной доставки данных владельцу
+	wsHub           *api.Hub // RU: Ссылка на WebSocket Hub для адресной доставки данных владельцу / EN: WebSocket Hub for targeted delivery
 	mqttClient      mqtt.Client
 	mqttSubscribed  atomic.Bool
 )
 
-func resolveDeviceOwnership(ctx context.Context, db *sql.DB, deviceID string) (deviceOwnership, error) {
+// RU: Проверяет принадлежность устройства комнате и пользователю в PostgreSQL
+// EN: Resolves device ownership (room, owner, room name) from PostgreSQL
+func resolveDeviceOwnership(ctx context.Context, pg *sql.DB, deviceID string) (deviceOwnership, error) {
 	var own deviceOwnership
-	err := db.QueryRowContext(
+	err := pg.QueryRowContext(
 		ctx,
 		`SELECT d.room_id, d.user_id, r.name
 		 FROM devices d
@@ -58,6 +65,8 @@ func resolveDeviceOwnership(ctx context.Context, db *sql.DB, deviceID string) (d
 	return own, err
 }
 
+// RU: Извлекает имя комнаты из MQTT-топика формата home/<room>/telemetry
+// EN: Extracts the room name from an MQTT topic matching home/<room>/telemetry
 func extractTopicRoomName(topic string) string {
 	parts := strings.Split(topic, "/")
 	if len(parts) >= 2 && parts[1] != "" && parts[1] != "+" {
@@ -66,13 +75,25 @@ func extractTopicRoomName(topic string) string {
 	return ""
 }
 
+// RU: Формирует детерминированный ключ идемпотентности для MQTT-сообщения
+// EN: Builds a deterministic idempotency key for an MQTT telemetry payload
+func buildMQTTDedupKey(topic string, payload TelemetryPayload) string {
+	deviceID := strings.TrimSpace(payload.DeviceID)
+	raw := fmt.Sprintf("mqtt|%s|%s|%s|%.4f|%s|%d",
+		topic, deviceID, payload.SensorType, payload.Value, payload.Unit, payload.Timestamp)
+	sum := sha256.Sum256([]byte(raw))
+	return "mqtt:" + deviceID + ":" + hex.EncodeToString(sum[:12])
+}
+
+// RU: Вставляет сырую телеметрию в MongoDB в едином UTC-формате
+// EN: Inserts raw telemetry into MongoDB with a normalized UTC timestamp
 func insertTelemetryMongo(ctx context.Context, coll *mongo.Collection, payload TelemetryPayload, roomID int64) error {
 	doc := bson.M{
 		"device_id":   payload.DeviceID,
 		"sensor_type": payload.SensorType,
 		"value":       payload.Value,
 		"unit":        payload.Unit,
-		"timestamp":   primitive.NewDateTimeFromTime(time.Unix(payload.Timestamp, 0)),
+		"timestamp":   primitive.NewDateTimeFromTime(time.Unix(payload.Timestamp, 0).UTC()),
 	}
 	if roomID > 0 {
 		doc["room_id"] = roomID
@@ -85,14 +106,16 @@ func insertTelemetryMongo(ctx context.Context, coll *mongo.Collection, payload T
 	return err
 }
 
-func updateRoomTemperaturePG(ctx context.Context, db *sql.DB, own deviceOwnership, value float64) error {
+// RU: Обновляет температуру комнаты в PostgreSQL с проверкой user_id
+// EN: Updates the room temperature in PostgreSQL scoped by room_id and user_id
+func updateRoomTemperaturePG(ctx context.Context, pg *sql.DB, own deviceOwnership, value float64) error {
 	tempStr := fmt.Sprintf("%.1f", value)
 	query := `
 		UPDATE rooms
 		SET temperature = $1, last_update = NOW()
 		WHERE id = $2 AND user_id = $3
 	`
-	res, err := db.ExecContext(ctx, query, tempStr, own.RoomID, own.UserID)
+	res, err := pg.ExecContext(ctx, query, tempStr, own.RoomID, own.UserID)
 	if err != nil {
 		return err
 	}
@@ -104,6 +127,8 @@ func updateRoomTemperaturePG(ctx context.Context, db *sql.DB, own deviceOwnershi
 	return nil
 }
 
+// RU: Обработчик входящих MQTT-сообщений с проверкой владения, дедупликацией и рассылкой
+// EN: MQTT message handler enforcing ownership checks, deduplication, persistence, and WS fan-out
 var messagePubHandler mqtt.MessageHandler = func(client mqtt.Client, msg mqtt.Message) {
 	var payload TelemetryPayload
 	if err := json.Unmarshal(msg.Payload(), &payload); err != nil {
@@ -111,13 +136,14 @@ var messagePubHandler mqtt.MessageHandler = func(client mqtt.Client, msg mqtt.Me
 		return
 	}
 
-	if strings.TrimSpace(payload.DeviceID) == "" {
+	payload.DeviceID = strings.TrimSpace(payload.DeviceID)
+	if payload.DeviceID == "" {
 		log.Printf("⚠️ [MQTT Dropped] Missing device_id in topic %s", msg.Topic())
 		return
 	}
 
 	if payload.Timestamp == 0 {
-		payload.Timestamp = time.Now().Unix()
+		payload.Timestamp = time.Now().UTC().Unix()
 	}
 
 	log.Printf("📡 [MQTT Received] Topic: %s | Device: %s | %s: %.2f %s",
@@ -151,6 +177,24 @@ var messagePubHandler mqtt.MessageHandler = func(client mqtt.Client, msg mqtt.Me
 		hasOwner = true
 	}
 
+	// RU: Отсекаем дубли/replay до записи в MongoDB, обновления Postgres и отправки в WebSocket
+	// EN: Drop duplicates/replays before Mongo insert, Postgres update, and WebSocket broadcast
+	if mongoCollection != nil {
+		dedupCtx, dedupCancel := context.WithTimeout(context.Background(), 3*time.Second)
+		dedupKey := buildMQTTDedupKey(msg.Topic(), payload)
+		claimed, err := db.ClaimTelemetryEvent(dedupCtx, mongoCollection.Database(), dedupKey, "mqtt", 24*time.Hour)
+		dedupCancel()
+		if err != nil {
+			log.Printf("❌ [MQTT Dedup Error] Failed to claim event for device=%s: %v", payload.DeviceID, err)
+			return
+		}
+		if !claimed {
+			log.Printf("♻️ [MQTT Duplicate Ignored] device=%s topic=%s ts=%d",
+				payload.DeviceID, msg.Topic(), payload.Timestamp)
+			return
+		}
+	}
+
 	metricRoomLabel := topicRoomName
 	if hasOwner && own.RoomName != "" {
 		metricRoomLabel = own.RoomName
@@ -159,7 +203,8 @@ var messagePubHandler mqtt.MessageHandler = func(client mqtt.Client, msg mqtt.Me
 		metricRoomLabel = "Unknown"
 	}
 
-	// 0. Обновление Prometheus-метрики для Grafana
+	// RU: 0. Обновление Prometheus-метрик для Grafana
+	// EN: 0. Update Prometheus metrics for Grafana
 	metrics.ProcessedTelemetryTotal.Inc()
 
 	if payload.SensorType == "temperature" {
@@ -168,7 +213,8 @@ var messagePubHandler mqtt.MessageHandler = func(client mqtt.Client, msg mqtt.Me
 		metrics.RoomHumidity.WithLabelValues(metricRoomLabel).Set(payload.Value)
 	}
 
-	// 1. Сохранение сырой телеметрии в MongoDB в едином формате (DateTime)
+	// RU: 1. Сохранение сырой телеметрии в MongoDB в едином формате (DateTime)
+	// EN: 1. Persist raw telemetry in MongoDB using a unified UTC DateTime format
 	if mongoCollection != nil {
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		err := insertTelemetryMongo(ctx, mongoCollection, payload, own.RoomID)
@@ -181,7 +227,8 @@ var messagePubHandler mqtt.MessageHandler = func(client mqtt.Client, msg mqtt.Me
 		}
 	}
 
-	// 2. Обновление текущего состояния комнаты строго по room_id + user_id
+	// RU: 2. Обновление текущего состояния комнаты строго по room_id + user_id
+	// EN: 2. Update current room temperature strictly by room_id and user_id
 	if postgresDB != nil && hasOwner && payload.SensorType == "temperature" {
 		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 		err := updateRoomTemperaturePG(ctx, postgresDB, own, payload.Value)
@@ -192,7 +239,8 @@ var messagePubHandler mqtt.MessageHandler = func(client mqtt.Client, msg mqtt.Me
 		}
 	}
 
-	// 3. Адресная отправка телеметрии только владельцу устройства/комнаты по WebSocket
+	// RU: 3. Адресная отправка телеметрии только владельцу устройства/комнаты по WebSocket
+	// EN: 3. Targeted WebSocket delivery exclusively to the verified device/room owner
 	if wsHub != nil {
 		if hasOwner && own.UserID > 0 {
 			wsHub.SendToUser(fmt.Sprintf("%d", own.UserID), payload)
@@ -203,6 +251,8 @@ var messagePubHandler mqtt.MessageHandler = func(client mqtt.Client, msg mqtt.Me
 	}
 }
 
+// RU: Обработчик успешного подключения к MQTT-брокеру и подписки на топик телеметрии
+// EN: Callback on MQTT broker connection that subscribes to the telemetry topic pattern
 var connectHandler mqtt.OnConnectHandler = func(client mqtt.Client) {
 	log.Println("✅ [MQTT] Successfully connected to broker!")
 
@@ -218,30 +268,36 @@ var connectHandler mqtt.OnConnectHandler = func(client mqtt.Client) {
 	}
 }
 
+// RU: Обработчик потери соединения с MQTT-брокером
+// EN: Callback triggered when connection to the MQTT broker is lost
 var connectLostHandler mqtt.ConnectionLostHandler = func(client mqtt.Client, err error) {
 	mqttSubscribed.Store(false)
 	log.Printf("⚠️ [MQTT Warning] Connection lost: %v", err)
 }
 
-// IsConnected returns whether the MQTT client is currently connected to the broker.
+// RU: IsConnected возвращает true, если MQTT-клиент подключён к брокеру
+// EN: IsConnected returns whether the MQTT client is currently connected to the broker
 func IsConnected() bool {
 	return mqttClient != nil && mqttClient.IsConnected()
 }
 
-// IsSubscribed returns whether the telemetry topic subscription is currently active.
+// RU: IsSubscribed возвращает true, если активна подписка на топик телеметрии
+// EN: IsSubscribed returns whether the telemetry topic subscription is currently active
 func IsSubscribed() bool {
 	return mqttSubscribed.Load()
 }
 
-// IsReady returns true only when connected to the broker and subscribed to telemetry.
+// RU: IsReady возвращает true только при подключении и активной подписке
+// EN: IsReady returns true only when connected to the broker and subscribed to telemetry
 func IsReady() bool {
 	return IsConnected() && IsSubscribed()
 }
 
-// InitMQTT принимает параметры для Mongo, Postgres и WebSocket Hub
-func InitMQTT(coll *mongo.Collection, db *sql.DB, hub *api.Hub) mqtt.Client {
+// RU: InitMQTT инициализирует MQTT-клиент с подключениями к MongoDB, PostgreSQL и WebSocket Hub
+// EN: InitMQTT initializes the MQTT client wired to MongoDB, PostgreSQL, and the WebSocket Hub
+func InitMQTT(coll *mongo.Collection, pg *sql.DB, hub *api.Hub) mqtt.Client {
 	mongoCollection = coll
-	postgresDB = db
+	postgresDB = pg
 	wsHub = hub
 	mqttSubscribed.Store(false)
 

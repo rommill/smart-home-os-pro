@@ -13,32 +13,39 @@ import (
 	"time"
 
 	"smart-home/api"
+	"smart-home/db"
 	"smart-home/mqtt"
 
 	"github.com/gin-gonic/gin"
-	_ "github.com/lib/pq" // Драйвер PostgreSQL для sql.Open
+	_ "github.com/lib/pq" // RU: Драйвер PostgreSQL для sql.Open / EN: PostgreSQL driver for sql.Open
 	"github.com/prometheus/client_golang/prometheus/promhttp"
 	"go.mongodb.org/mongo-driver/mongo"
 	"go.mongodb.org/mongo-driver/mongo/options"
 )
 
 func main() {
+	// RU: Проверяем обязательный секрет JWT до запуска сетевых сервисов
+	// EN: Validate required JWT secret before starting network services
 	jwtSecret := os.Getenv("JWT_SECRET")
 	if jwtSecret == "" || jwtSecret == "change_me_in_production" {
 		log.Fatal("FATAL: JWT_SECRET is not set or using insecure default value!")
 	}
 
+	// RU: Строка подключения к PostgreSQL (с безопасным fallback для локального запуска)
+	// EN: PostgreSQL connection string (with safe local fallback)
 	postgresURL := os.Getenv("POSTGRES_URL")
 	if postgresURL == "" {
 		postgresURL = "postgresql://admin:smart_password@db_relational:5432/smart_home_db?sslmode=disable"
 	}
 
+	// RU: URI подключения к MongoDB
+	// EN: MongoDB connection URI
 	mongoURI := os.Getenv("MONGO_URI")
 	if mongoURI == "" {
 		mongoURI = "mongodb://db_nosql:27017"
 	}
 
-	// RU: Надежное подключение к PostgreSQL с циклом повторных попыток (Retry Loop)
+	// RU: Надёжное подключение к PostgreSQL с циклом повторных попыток (Retry Loop)
 	// EN: Reliable PostgreSQL connection with a retry loop
 	var pgDB *sql.DB
 	var err error
@@ -63,7 +70,7 @@ func main() {
 		time.Sleep(2 * time.Second)
 	}
 
-	// RU: Надежное подключение к MongoDB с циклом повторных попыток
+	// RU: Надёжное подключение к MongoDB с циклом повторных попыток
 	// EN: Reliable MongoDB connection with a retry loop
 	var mongoClient *mongo.Client
 	log.Println("⏳ Connecting to MongoDB...")
@@ -92,23 +99,34 @@ func main() {
 		time.Sleep(2 * time.Second)
 	}
 
-	mongoColl := mongoClient.Database("smart_home").Collection("telemetry")
+	// RU: Получаем базу и коллекцию телеметрии, затем гарантируем TTL и индексы дедупликации
+	// EN: Resolve telemetry database and collection, then ensure TTL and deduplication indexes
+	mongoDB := mongoClient.Database("smart_home")
+	mongoColl := mongoDB.Collection("telemetry")
 
-	// RU: Создаем и запускаем WebSocket Hub для адресной доставки данных владельцам
+	idxCtx, idxCancel := context.WithTimeout(context.Background(), 15*time.Second)
+	if err := db.EnsureTelemetryIndexes(idxCtx, mongoDB, mongoColl, 30*24*time.Hour); err != nil {
+		idxCancel()
+		log.Fatalf("❌ FATAL: Failed to ensure telemetry indexes: %v", err)
+	}
+	idxCancel()
+
+	// RU: Создаём и запускаем WebSocket Hub для адресной доставки данных владельцам
 	// EN: Create and start the WebSocket Hub for targeted real-time delivery
 	wsHub := api.NewHub()
 	go wsHub.Run()
 
-	// RU: Инициализируем MQTT подписчик и передаем wsHub для адресной доставки сообщений
+	// RU: Инициализируем MQTT-подписчик и передаём wsHub для адресной доставки сообщений
 	// EN: Initialize MQTT subscriber and pass wsHub for targeted message delivery
 	mqttClient := mqtt.InitMQTT(mongoColl, pgDB, wsHub)
 
+	// RU: Инициализируем Gin-роутер и глобальные middleware (метрики, CORS)
+	// EN: Initialize Gin router and global middleware (metrics, CORS)
 	r := gin.Default()
 	r.Use(api.PrometheusMiddleware())
 	r.Use(api.CORSMiddleware())
 
 	// --- Healthcheck & Readiness Probes ---
-
 	// RU: Liveness probe: проверяет, что HTTP-сервер работает
 	// EN: Liveness probe: verifies the HTTP server is running
 	r.GET("/healthz", func(c *gin.Context) {
@@ -120,6 +138,8 @@ func main() {
 	r.GET("/readyz", api.Readyz(pgDB, mongoClient, mqtt.IsReady))
 
 	// --- Prometheus Metrics Endpoint ---
+	// RU: Эндпоинт экспорта метрик Prometheus
+	// EN: Prometheus metrics scraping endpoint
 	r.GET("/metrics", gin.WrapH(promhttp.Handler()))
 
 	// --- WebSocket Endpoint ---
@@ -130,11 +150,13 @@ func main() {
 	})
 
 	// --- Public Endpoints ---
+	// RU: Публичные эндпоинты аутентификации и приёма телеметрии
+	// EN: Public authentication and telemetry ingestion endpoints
 	r.POST("/login", api.LoginRateLimiter(5, 1*time.Minute), api.Login(pgDB))
 	r.POST("/api/v1/telemetry", api.PostTelemetry(mongoColl))
 
 	// --- Service / Emulator Endpoints (Protected by API Key) ---
-	// RU: Эндпоинты для фоновых сервисов и эмуляторов, защищенные системным API-ключом
+	// RU: Эндпоинты для фоновых сервисов и эмуляторов, защищённые системным API-ключом
 	// EN: Endpoints for background services and emulators, protected by a system API key
 	serviceGroup := r.Group("/api/v1/service")
 	serviceGroup.Use(api.ServiceAuthMiddleware())
@@ -143,6 +165,8 @@ func main() {
 	}
 
 	// --- Protected Endpoints (Requires JWT Authentication) ---
+	// RU: Защищённые эндпоинты пользователя (требуют JWT)
+	// EN: User-protected endpoints (require JWT authentication)
 	protected := r.Group("/")
 	protected.Use(api.AuthMiddleware())
 	{
@@ -150,6 +174,8 @@ func main() {
 		protected.POST("/rooms/:id/target-temp", api.UpdateTargetTemperature(pgDB))
 	}
 
+	// RU: Нормализуем порт HTTP-сервера (поддержка формата "8080" и ":8080")
+	// EN: Normalize HTTP server port (supports both "8080" and ":8080")
 	port := os.Getenv("PORT")
 	if port == "" {
 		port = "8080"
@@ -207,7 +233,7 @@ func main() {
 		mongoCancel()
 	}
 
-	if mqttClient.IsConnected() {
+	if mqttClient != nil && mqttClient.IsConnected() {
 		mqttClient.Disconnect(250)
 	}
 

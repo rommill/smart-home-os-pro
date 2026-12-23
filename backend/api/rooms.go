@@ -1,91 +1,125 @@
 package api
 
 import (
-    "context"
-    "database/sql"
-    "fmt"
-    "log"
-    "net/http"
-    "time"
+	"context"
+	"database/sql"
+	"fmt"
+	"log"
+	"math"
+	"net/http"
+	"strconv"
+	"strings"
+	"time"
 
-    "github.com/gin-gonic/gin"
+	"github.com/gin-gonic/gin"
 )
 
-// UpdateTargetTemperature safely updates room target temperature parameters with RLS validation.
+func parseUserID(raw interface{}) (int64, error) {
+	switch v := raw.(type) {
+	case int64:
+		return v, nil
+	case int:
+		return int64(v), nil
+	case int32:
+		return int64(v), nil
+	case float64:
+		return int64(v), nil
+	case string:
+		return strconv.ParseInt(strings.TrimSpace(v), 10, 64)
+	default:
+		return strconv.ParseInt(strings.TrimSpace(fmt.Sprintf("%v", raw)), 10, 64)
+	}
+}
+
+// UpdateTargetTemperature safely updates room target temperature with explicit ownership and RLS context.
 func UpdateTargetTemperature(db *sql.DB) gin.HandlerFunc {
-    return func(c *gin.Context) {
-        if db == nil {
-            log.Println("❌ [ROOM UPDATE] Database connection is nil")
-            c.JSON(http.StatusInternalServerError, gin.H{"error": "Internal server error"})
-            return
-        }
+	return func(c *gin.Context) {
+		if db == nil {
+			log.Println("❌ [ROOM UPDATE] Database connection is nil")
+			c.JSON(http.StatusInternalServerError, gin.H{"error": "Internal server error"})
+			return
+		}
 
-        userID, exists := getUserIDFromContext(c)
-        if !exists || userID == nil {
-            c.JSON(http.StatusUnauthorized, gin.H{"error": "Unauthorized: user context missing"})
-            return
-        }
+		rawUserID, exists := getUserIDFromContext(c)
+		if !exists || rawUserID == nil {
+			c.JSON(http.StatusUnauthorized, gin.H{"error": "Unauthorized: user context missing"})
+			return
+		}
 
-        roomIDStr := c.Param("id")
-        var roomID int
-        if _, err := fmt.Sscanf(roomIDStr, "%d", &roomID); err != nil {
-            c.JSON(http.StatusBadRequest, gin.H{"error": "Invalid room ID format"})
-            return
-        }
+		userID, err := parseUserID(rawUserID)
+		if err != nil || userID <= 0 {
+			c.JSON(http.StatusUnauthorized, gin.H{"error": "Unauthorized: invalid user context"})
+			return
+		}
 
-        var input struct {
-            TargetTemperature float64 `json:"target_temperature"`
-        }
+		roomID, err := strconv.ParseInt(c.Param("id"), 10, 64)
+		if err != nil || roomID <= 0 {
+			c.JSON(http.StatusBadRequest, gin.H{"error": "Invalid room ID format"})
+			return
+		}
 
-        if err := c.ShouldBindJSON(&input); err != nil {
-            c.JSON(http.StatusBadRequest, gin.H{"error": "Invalid request payload parameters"})
-            return
-        }
+		var input struct {
+			TargetTemperature float64 `json:"target_temperature" binding:"required"`
+		}
+		if err := c.ShouldBindJSON(&input); err != nil {
+			c.JSON(http.StatusBadRequest, gin.H{"error": "Invalid request payload parameters"})
+			return
+		}
 
-        ctx, cancel := context.WithTimeout(c.Request.Context(), 3*time.Second)
-        defer cancel()
+		if math.IsNaN(input.TargetTemperature) || math.IsInf(input.TargetTemperature, 0) ||
+			input.TargetTemperature < 5 || input.TargetTemperature > 40 {
+			c.JSON(http.StatusBadRequest, gin.H{"error": "target_temperature is out of valid range (5 to 40)"})
+			return
+		}
 
-        tx, err := db.BeginTx(ctx, nil)
-        if err != nil {
-            log.Printf("❌ [ROOM UPDATE TX ERROR] BeginTx failed: %v", err)
-            c.JSON(http.StatusInternalServerError, gin.H{"error": "Failed to initialize transaction"})
-            return
-        }
-        defer func() {
-            _ = tx.Rollback()
-        }()
+		ctx, cancel := context.WithTimeout(c.Request.Context(), 3*time.Second)
+		defer cancel()
 
-        userIDStr := fmt.Sprintf("%v", userID)
-        if _, err := tx.ExecContext(ctx, "SELECT set_config('app.current_user_id', $1, true)", userIDStr); err != nil {
-            log.Printf("❌ [ROOM UPDATE RLS ERROR] Failed to set app.current_user_id: %v", err)
-            c.JSON(http.StatusInternalServerError, gin.H{"error": "Failed to configure session context"})
-            return
-        }
+		tx, err := db.BeginTx(ctx, nil)
+		if err != nil {
+			log.Printf("❌ [ROOM UPDATE TX ERROR] BeginTx failed: %v", err)
+			c.JSON(http.StatusInternalServerError, gin.H{"error": "Failed to initialize transaction"})
+			return
+		}
+		defer func() {
+			_ = tx.Rollback()
+		}()
 
-        query := `UPDATE rooms SET target_temperature = $1 WHERE id = $2`
-        result, err := tx.ExecContext(ctx, query, input.TargetTemperature, roomID)
-        if err != nil {
-            log.Printf("❌ [ROOM UPDATE DB ERROR] Query failed: %v", err)
-            c.JSON(http.StatusInternalServerError, gin.H{"error": "Failed to update room parameters"})
-            return
-        }
+		// Выставляем app.current_user_id локально на транзакцию для PostgreSQL RLS.
+		if _, err := tx.ExecContext(ctx, "SELECT set_config('app.current_user_id', $1, true)", strconv.FormatInt(userID, 10)); err != nil {
+			log.Printf("❌ [ROOM UPDATE RLS ERROR] Failed to set app.current_user_id: %v", err)
+			c.JSON(http.StatusInternalServerError, gin.H{"error": "Failed to configure session context"})
+			return
+		}
 
-        rowsAffected, err := result.RowsAffected()
-        if err != nil || rowsAffected == 0 {
-            c.JSON(http.StatusNotFound, gin.H{"error": "Room not found or modification unauthorized"})
-            return
-        }
+		query := `
+			UPDATE rooms
+			SET target_temperature = $1
+			WHERE id = $2 AND user_id = $3
+		`
+		result, err := tx.ExecContext(ctx, query, input.TargetTemperature, roomID, userID)
+		if err != nil {
+			log.Printf("❌ [ROOM UPDATE DB ERROR] Query failed: %v", err)
+			c.JSON(http.StatusInternalServerError, gin.H{"error": "Failed to update room parameters"})
+			return
+		}
 
-        if err := tx.Commit(); err != nil {
-            log.Printf("❌ [ROOM UPDATE COMMIT ERROR] Transaction commit failed: %v", err)
-            c.JSON(http.StatusInternalServerError, gin.H{"error": "Failed to finalize transaction"})
-            return
-        }
+		rowsAffected, err := result.RowsAffected()
+		if err != nil || rowsAffected == 0 {
+			c.JSON(http.StatusNotFound, gin.H{"error": "Room not found or modification unauthorized"})
+			return
+		}
 
-        c.JSON(http.StatusOK, gin.H{
-            "message":            "Target temperature updated successfully",
-            "room_id":            roomID,
-            "target_temperature": input.TargetTemperature,
-        })
-    }
+		if err := tx.Commit(); err != nil {
+			log.Printf("❌ [ROOM UPDATE COMMIT ERROR] Transaction commit failed: %v", err)
+			c.JSON(http.StatusInternalServerError, gin.H{"error": "Failed to finalize transaction"})
+			return
+		}
+
+		c.JSON(http.StatusOK, gin.H{
+			"message":            "Target temperature updated successfully",
+			"room_id":            roomID,
+			"target_temperature": input.TargetTemperature,
+		})
+	}
 }

@@ -2,8 +2,11 @@ package api
 
 import (
 	"context"
+	"crypto/sha256"
 	"crypto/subtle"
+	"encoding/hex"
 	"errors"
+	"fmt"
 	"log"
 	"math"
 	"net/http"
@@ -11,14 +14,17 @@ import (
 	"strings"
 	"time"
 
+	"smart-home/db"
 	"smart-home/models"
 
 	"github.com/gin-gonic/gin"
+	"go.mongodb.org/mongo-driver/bson"
+	"go.mongodb.org/mongo-driver/bson/primitive"
 	"go.mongodb.org/mongo-driver/mongo"
 )
 
-// [EN] isValidAPIKey performs a constant-time comparison between client and expected API keys.
-// [RU] isValidAPIKey выполняет сравнение клиентского и ожидаемого API-ключей за постоянное время.
+// RU: Безопасно сравнивает API-ключ клиента с эталонным значением (constant-time)
+// EN: Compares client and expected API keys in constant time
 func isValidAPIKey(clientKey, expectedKey string) bool {
 	if expectedKey == "" || clientKey == "" {
 		return false
@@ -26,8 +32,8 @@ func isValidAPIKey(clientKey, expectedKey string) bool {
 	return subtle.ConstantTimeCompare([]byte(clientKey), []byte(expectedKey)) == 1
 }
 
-// [EN] validateTelemetryInput validates core fields and physical bounds of incoming telemetry.
-// [RU] validateTelemetryInput проверяет обязательные поля и физические границы входящей телеметрии.
+// RU: Проверяет обязательные поля и физические диапазоны телеметрии
+// EN: Validates required fields and physical bounds of incoming telemetry
 func validateTelemetryInput(input models.BLETelemetryInput) error {
 	deviceID := strings.TrimSpace(input.DeviceID)
 	if deviceID == "" {
@@ -55,12 +61,67 @@ func validateTelemetryInput(input models.BLETelemetryInput) error {
 	return nil
 }
 
-// [EN] PostTelemetry handles incoming telemetry payloads from climate emulators and BLE bridges with API-key protection.
-// [RU] PostTelemetry обрабатывает входящую телеметрию от климатических эмуляторов и BLE-мостов с защитой по API-ключу.
+// RU: Нормализует метку времени из разных форматов в UTC
+// EN: Normalizes heterogeneous timestamp representations into UTC
+func normalizeTelemetryTimestamp(raw interface{}) time.Time {
+	now := time.Now().UTC()
+	switch v := raw.(type) {
+	case time.Time:
+		if v.IsZero() {
+			return now
+		}
+		return v.UTC()
+	case *time.Time:
+		if v == nil || v.IsZero() {
+			return now
+		}
+		return v.UTC()
+	case int64:
+		if v == 0 {
+			return now
+		}
+		if v > 1e12 {
+			return time.UnixMilli(v).UTC()
+		}
+		return time.Unix(v, 0).UTC()
+	case float64:
+		if v == 0 || math.IsNaN(v) || math.IsInf(v, 0) {
+			return now
+		}
+		if v > 1e12 {
+			return time.UnixMilli(int64(v)).UTC()
+		}
+		return time.Unix(int64(v), 0).UTC()
+	case string:
+		s := strings.TrimSpace(v)
+		if s == "" {
+			return now
+		}
+		if parsed, err := time.Parse(time.RFC3339Nano, s); err == nil {
+			return parsed.UTC()
+		}
+		if parsed, err := time.Parse(time.RFC3339, s); err == nil {
+			return parsed.UTC()
+		}
+		return now
+	default:
+		return now
+	}
+}
+
+// RU: Строит ключ идемпотентности для HTTP-телеметрии по нормализованному времени и значениям
+// EN: Builds an idempotency key for HTTP telemetry from normalized timestamp and readings
+func buildHTTPTelemetryDedupKey(deviceID string, ts time.Time, input models.BLETelemetryInput) string {
+	raw := fmt.Sprintf("http_telemetry|%s|%d|%.4f|%.4f|%d|%d",
+		deviceID, ts.UnixMilli(), input.Temperature, input.Humidity, input.Battery, input.VoltageMV)
+	sum := sha256.Sum256([]byte(raw))
+	return "http_telemetry:" + deviceID + ":" + hex.EncodeToString(sum[:12])
+}
+
+// RU: PostTelemetry принимает телеметрию от эмуляторов и мостов с проверкой X-API-Key и дедупликацией
+// EN: PostTelemetry handles incoming telemetry payloads with X-API-Key auth and deduplication
 func PostTelemetry(mongoColl *mongo.Collection) gin.HandlerFunc {
 	return func(c *gin.Context) {
-		// [EN] Read expected API key from environment without insecure fallback defaults
-		// [RU] Читаем ожидаемый API-ключ из окружения без небезопасных дефолтных значений
 		expectedAPIKey := os.Getenv("SERVICE_API_KEY")
 		if expectedAPIKey == "" {
 			log.Println("❌ [SECURITY ERROR] SERVICE_API_KEY is not configured")
@@ -68,8 +129,6 @@ func PostTelemetry(mongoColl *mongo.Collection) gin.HandlerFunc {
 			return
 		}
 
-		// [EN] Validate X-API-Key header using constant-time comparison without logging secrets
-		// [RU] Проверяем заголовок X-API-Key через constant-time сравнение без логирования секретов
 		clientKey := c.GetHeader("X-API-Key")
 		if !isValidAPIKey(clientKey, expectedAPIKey) {
 			log.Printf("⚠️ [SECURITY WARNING] Unauthorized telemetry attempt from IP %s", c.ClientIP())
@@ -90,8 +149,6 @@ func PostTelemetry(mongoColl *mongo.Collection) gin.HandlerFunc {
 			return
 		}
 
-		// [EN] Reject out-of-range or malformed sensor values before writing to MongoDB
-		// [RU] Отклоняем некорректные или выходящие за границы значения датчиков до записи в MongoDB
 		if err := validateTelemetryInput(input); err != nil {
 			log.Printf("⚠️ [TELEMETRY VALIDATION ERROR] device=%s: %v", strings.TrimSpace(input.DeviceID), err)
 			c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
@@ -101,22 +158,41 @@ func PostTelemetry(mongoColl *mongo.Collection) gin.HandlerFunc {
 		ctx, cancel := context.WithTimeout(c.Request.Context(), 3*time.Second)
 		defer cancel()
 
-		// [EN] Insert raw telemetry document into MongoDB
-		// [RU] Сохраняем сырой документ телеметрии в MongoDB
-		doc := map[string]interface{}{
-			"device_id":   strings.TrimSpace(input.DeviceID),
+		deviceID := strings.TrimSpace(input.DeviceID)
+		ts := normalizeTelemetryTimestamp(input.Timestamp)
+		now := time.Now().UTC()
+
+		// RU: Проверяем идемпотентность до записи в MongoDB
+		// EN: Check idempotency before inserting into MongoDB
+		dedupKey := buildHTTPTelemetryDedupKey(deviceID, ts, input)
+		claimed, err := db.ClaimTelemetryEvent(ctx, mongoColl.Database(), dedupKey, "http_telemetry", 24*time.Hour)
+		if err != nil {
+			log.Printf("❌ [TELEMETRY DEDUP ERROR] Failed to claim event: %v", err)
+			c.JSON(http.StatusInternalServerError, gin.H{"error": "Failed to verify telemetry idempotency"})
+			return
+		}
+		if !claimed {
+			c.JSON(http.StatusOK, gin.H{
+				"status":  "duplicate_ignored",
+				"message": "Duplicate telemetry payload ignored",
+			})
+			return
+		}
+
+		doc := bson.M{
+			"device_id":   deviceID,
 			"rssi":        input.RSSI,
-			"timestamp":   input.Timestamp,
+			"timestamp":   primitive.NewDateTimeFromTime(ts),
 			"sensor_type": input.SensorType,
 			"value":       input.Temperature,
 			"temperature": input.Temperature,
 			"humidity":    input.Humidity,
 			"battery":     input.Battery,
 			"voltage_mv":  input.VoltageMV,
-			"created_at":  time.Now(),
+			"created_at":  primitive.NewDateTimeFromTime(now),
 		}
 
-		_, err := mongoColl.InsertOne(ctx, doc)
+		_, err = mongoColl.InsertOne(ctx, doc)
 		if err != nil {
 			log.Printf("❌ [TELEMETRY DB ERROR] Failed to insert document: %v", err)
 			c.JSON(http.StatusInternalServerError, gin.H{"error": "Failed to store telemetry data"})
