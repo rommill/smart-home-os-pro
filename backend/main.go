@@ -233,8 +233,8 @@ func main() {
 		mongoCancel()
 	}
 
-	if mqttClient != nil && mqttClient.IsConnected() {
-		mqttClient.Disconnect(250)
+	if mqttClient.IsConnected() {
+	mqttClient.Disconnect(250)
 	}
 
 	log.Println("✅ Server exited cleanly")
